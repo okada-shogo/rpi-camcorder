@@ -7,10 +7,14 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	osignal "os/signal"
@@ -1322,6 +1326,106 @@ func handleEvent(e tev) bool {
 	return false
 }
 
+// ---- HTTP offload ----------------------------------------------------------
+func basicAuth(user, pass string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok ||
+			subtle.ConstantTimeCompare([]byte(u), []byte(user)) != 1 ||
+			subtle.ConstantTimeCompare([]byte(p), []byte(pass)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Basic realm="camcorder"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func renderIndex(w http.ResponseWriter) {
+	clips := listClips()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>camcorder</title>
+<style>body{background:#111;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:20px}
+h1{font-size:20px;margin:0 0 4px}a{color:#6cf;text-decoration:none}
+ul{padding:0;margin:16px 0}.row{display:flex;gap:12px;justify-content:space-between;
+align-items:center;border-bottom:1px solid #333;padding:10px 0}
+.meta{color:#888;font-size:12px}button{background:#a22;color:#fff;border:0;padding:6px 10px;border-radius:4px}</style>
+</head><body><h1>camcorder</h1><p class="meta">%d clip(s)</p><ul>`, len(clips))
+	for _, c := range clips {
+		name := filepath.Base(c)
+		size := int64(0)
+		if fi, err := os.Stat(c); err == nil {
+			size = fi.Size()
+		}
+		fmt.Fprintf(w, `<li><div class="row"><a href="/clips/%s">%s</a><span class="meta">%.1f MB</span>`+
+			`<form method="post" action="/delete" onsubmit="return confirm('Delete %s?')">`+
+			`<input type="hidden" name="name" value="%s"><button>delete</button></form></div></li>`,
+			html.EscapeString(name), html.EscapeString(name), float64(size)/1048576,
+			html.EscapeString(name), html.EscapeString(name))
+	}
+	fmt.Fprint(w, `</ul></body></html>`)
+}
+
+func startHTTP() {
+	pass := os.Getenv("CAMCORDER_PASS")
+	if pass == "" {
+		fmt.Fprintln(os.Stderr, "http: CAMCORDER_PASS not set, server disabled")
+		return
+	}
+	addr := envOr("CAMCORDER_HTTP", ":8080")
+	user := envOr("CAMCORDER_USER", "camcorder")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		renderIndex(w)
+	})
+	mux.HandleFunc("/clips/", func(w http.ResponseWriter, r *http.Request) {
+		name := filepath.Base(r.URL.Path)
+		if name == "" || name == "." || name == "/" {
+			http.NotFound(w, r)
+			return
+		}
+		p := filepath.Join(clipsDir, name)
+		if !strings.HasPrefix(p, clipsDir) {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+		http.ServeFile(w, r, p)
+	})
+	mux.HandleFunc("/delete", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		name := filepath.Base(r.FormValue("name"))
+		if name != "" && name != "." {
+			os.Remove(filepath.Join(clipsDir, name))
+		}
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"recording": recording,
+			"saving":    saving,
+			"clips":     len(listClips()),
+		})
+	})
+
+	go func() {
+		fmt.Fprintf(os.Stderr, "http: listening on %s\n", addr)
+		if err := http.ListenAndServe(addr, basicAuth(user, pass, mux)); err != nil {
+			fmt.Fprintln(os.Stderr, "http:", err)
+		}
+	}()
+}
+
 func main() {
 	if err := openFB(); err != nil {
 		fmt.Fprintln(os.Stderr, "fb:", err)
@@ -1359,6 +1463,8 @@ func main() {
 		}
 		os.Exit(0)
 	}()
+
+	startHTTP()
 
 	clips = listClips()
 	startLive(false)
