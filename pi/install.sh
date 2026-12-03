@@ -26,7 +26,7 @@ echo "== http password =="
 install -d -m 0755 /etc/camcorder
 if [ ! -f /etc/camcorder/http.env ]; then
 	PASS=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 20)
-	printf 'CAMCORDER_HTTP=:8080\nCAMCORDER_USER=camcorder\nCAMCORDER_PASS=%s\n' "$PASS" >/etc/camcorder/http.env
+	printf 'CAMCORDER_HTTPS=:8443\nCAMCORDER_USER=camcorder\nCAMCORDER_PASS=%s\nCAMCORDER_CERT_DIR=/var/lib/camcorder\n' "$PASS" >/etc/camcorder/http.env
 	chmod 600 /etc/camcorder/http.env
 	echo "HTTP password written to /etc/camcorder/http.env"
 fi

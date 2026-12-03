@@ -75,6 +75,28 @@ makes ffmpeg stall video to keep A/V sync (seconds of preview lag). Running
 `arecord` separately keeps the preview real-time; the final file is muxed with a
 stream copy, so there is no re-encode.
 
+## Offload over HTTP(S)
+
+The app serves the clip directory on the LAN at **`https://<pi>:8443/`** with
+Basic auth. The installer generates the password into
+`/etc/camcorder/http.env`.
+
+- `/` — clip list, a live snapshot (refreshes ~1.5 s), inline play, download, delete
+- `/play/<file>` — inline playback (H.264/AAC MP4 plays natively in browsers)
+- `/clips/<file>` — download
+- `/snapshot.jpg` — one JPEG frame
+- `/status` — JSON (`recording`, `saving`, `clips`)
+
+The certificate is self-signed and generated on first run, so the browser warns
+once. Measured on a Zero 2 W over 2.4 GHz Wi-Fi: **~4.2 MB/s plain, ~3.8 MB/s
+over TLS** — the link is the bottleneck, not encryption.
+
+For bulk/robust transfers prefer rsync (resumes with `--partial`):
+
+```bash
+rsync -av --partial --progress shogo@<pi>:/home/shogo/clips/ ./clips/
+```
+
 ## Configuration
 
 | Env var | Default | Meaning |

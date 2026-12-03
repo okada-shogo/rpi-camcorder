@@ -7,13 +7,24 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/subtle"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"html"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
 	"math"
+	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1350,32 +1361,105 @@ func renderIndex(w http.ResponseWriter) {
 h1{font-size:20px;margin:0 0 4px}a{color:#6cf;text-decoration:none}
 ul{padding:0;margin:16px 0}.row{display:flex;gap:12px;justify-content:space-between;
 align-items:center;border-bottom:1px solid #333;padding:10px 0}
-.meta{color:#888;font-size:12px}button{background:#a22;color:#fff;border:0;padding:6px 10px;border-radius:4px}</style>
-</head><body><h1>camcorder</h1><p class="meta">%d clip(s)</p><ul>`, len(clips))
+.meta{color:#888;font-size:12px}button{background:#a22;color:#fff;border:0;padding:6px 10px;border-radius:4px}
+img{border:1px solid #333;border-radius:6px;image-rendering:pixelated;width:320px;max-width:100%}</style>
+</head><body><h1>camcorder</h1><p class="meta">%d clip(s)</p>
+<img id="snap" src="/snapshot.jpg" alt="preview">
+<script>setInterval(function(){document.getElementById('snap').src='/snapshot.jpg?'+Date.now()},1500)</script>
+<ul>`, len(clips))
 	for _, c := range clips {
 		name := filepath.Base(c)
 		size := int64(0)
 		if fi, err := os.Stat(c); err == nil {
 			size = fi.Size()
 		}
-		fmt.Fprintf(w, `<li><div class="row"><a href="/clips/%s">%s</a><span class="meta">%.1f MB</span>`+
+		fmt.Fprintf(w, `<li><div class="row"><a href="/play/%s">&#9654;</a> <a href="/clips/%s">%s</a>`+
+			`<span class="meta">%.1f MB</span>`+
 			`<form method="post" action="/delete" onsubmit="return confirm('Delete %s?')">`+
 			`<input type="hidden" name="name" value="%s"><button>delete</button></form></div></li>`,
-			html.EscapeString(name), html.EscapeString(name), float64(size)/1048576,
-			html.EscapeString(name), html.EscapeString(name))
+			html.EscapeString(name), html.EscapeString(name), html.EscapeString(name),
+			float64(size)/1048576, html.EscapeString(name), html.EscapeString(name))
 	}
 	fmt.Fprint(w, `</ul></body></html>`)
 }
 
-func startHTTP() {
-	pass := os.Getenv("CAMCORDER_PASS")
-	if pass == "" {
-		fmt.Fprintln(os.Stderr, "http: CAMCORDER_PASS not set, server disabled")
-		return
+func ensureCert(dir string) (string, string, error) {
+	certPath := filepath.Join(dir, "tls.crt")
+	keyPath := filepath.Join(dir, "tls.key")
+	if fileExists(certPath) && fileExists(keyPath) {
+		return certPath, keyPath, nil
 	}
-	addr := envOr("CAMCORDER_HTTP", ":8080")
-	user := envOr("CAMCORDER_USER", "camcorder")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", "", err
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: "camcorder"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"camcorder", "localhost"},
+	}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
+				tmpl.IPAddresses = append(tmpl.IPAddresses, ipn.IP)
+			}
+		}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return "", "", err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644); err != nil {
+		return "", "", err
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+		return "", "", err
+	}
+	return certPath, keyPath, nil
+}
 
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+var latestFrame atomic.Value // []byte, most recent RGB565 preview frame
+
+func snapshotJPEG(w io.Writer) bool {
+	v := latestFrame.Load()
+	if v == nil {
+		return false
+	}
+	frame := v.([]byte)
+	img := image.NewRGBA(image.Rect(0, 0, CAPW, CAPH))
+	for y := 0; y < CAPH; y++ {
+		for x := 0; x < CAPW; x++ {
+			i := (y*CAPW + x) * 2
+			c := uint16(frame[i]) | uint16(frame[i+1])<<8
+			img.SetRGBA(x, y, color.RGBA{
+				uint8((c>>11)&0x1f) << 3,
+				uint8((c>>5)&0x3f) << 2,
+				uint8(c&0x1f) << 3,
+				255,
+			})
+		}
+	}
+	return jpeg.Encode(w, img, &jpeg.Options{Quality: 80}) == nil
+}
+
+func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -1386,17 +1470,30 @@ func startHTTP() {
 	})
 	mux.HandleFunc("/clips/", func(w http.ResponseWriter, r *http.Request) {
 		name := filepath.Base(r.URL.Path)
-		if name == "" || name == "." || name == "/" {
-			http.NotFound(w, r)
-			return
-		}
-		p := filepath.Join(clipsDir, name)
-		if !strings.HasPrefix(p, clipsDir) {
+		p, ok := clipPath(name)
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 		http.ServeFile(w, r, p)
+	})
+	mux.HandleFunc("/play/", func(w http.ResponseWriter, r *http.Request) {
+		name := filepath.Base(r.URL.Path)
+		p, ok := clipPath(name)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Disposition", "inline")
+		http.ServeFile(w, r, p)
+	})
+	mux.HandleFunc("/snapshot.jpg", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		if !snapshotJPEG(w) {
+			http.Error(w, "no signal", http.StatusServiceUnavailable)
+		}
 	})
 	mux.HandleFunc("/delete", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -1417,13 +1514,54 @@ func startHTTP() {
 			"clips":     len(listClips()),
 		})
 	})
+	return mux
+}
 
-	go func() {
-		fmt.Fprintf(os.Stderr, "http: listening on %s\n", addr)
-		if err := http.ListenAndServe(addr, basicAuth(user, pass, mux)); err != nil {
-			fmt.Fprintln(os.Stderr, "http:", err)
+func clipPath(name string) (string, bool) {
+	if name == "" || name == "." || name == "/" {
+		return "", false
+	}
+	p := filepath.Join(clipsDir, name)
+	if !strings.HasPrefix(p, clipsDir) {
+		return "", false
+	}
+	if !fileExists(p) {
+		return "", false
+	}
+	return p, true
+}
+
+func startHTTP() {
+	pass := os.Getenv("CAMCORDER_PASS")
+	if pass == "" {
+		fmt.Fprintln(os.Stderr, "http: CAMCORDER_PASS not set, server disabled")
+		return
+	}
+	user := envOr("CAMCORDER_USER", "camcorder")
+	handler := basicAuth(user, pass, newMux())
+
+	if addr := os.Getenv("CAMCORDER_HTTPS"); addr != "" {
+		dir := envOr("CAMCORDER_CERT_DIR", "/var/lib/camcorder")
+		cert, key, err := ensureCert(dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tls cert:", err)
+		} else {
+			go func() {
+				fmt.Fprintf(os.Stderr, "https: listening on %s\n", addr)
+				if err := http.ListenAndServeTLS(addr, cert, key, handler); err != nil {
+					fmt.Fprintln(os.Stderr, "https:", err)
+				}
+			}()
 		}
-	}()
+	}
+	if addr := os.Getenv("CAMCORDER_HTTP"); addr != "" {
+		go func() {
+			fmt.Fprintf(os.Stderr, "http: listening on %s\n", addr)
+			if err := http.ListenAndServe(addr, handler); err != nil {
+				fmt.Fprintln(os.Stderr, "http:", err)
+			}
+		}()
+	}
 }
 
 func main() {
@@ -1488,6 +1626,9 @@ func main() {
 			}
 		case f := <-frames:
 			if curMode == modeLive || curMode == modePlay {
+				if curMode == modeLive {
+					latestFrame.Store(f)
+				}
 				blitPreview(f)
 				if curMode == modeLive {
 					drawRecFrame()
