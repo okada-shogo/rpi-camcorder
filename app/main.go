@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -812,6 +813,7 @@ func stopRecordingAsync() {
 	mux(v, a, final)
 	os.Remove(v)
 	os.Remove(a)
+	ensureThumb(final)
 	clips = listClips()
 	saving = false
 	status = "READY"
@@ -1352,35 +1354,68 @@ func basicAuth(user, pass string, next http.Handler) http.Handler {
 	})
 }
 
+func thumbPath(clip string) string { return clip + ".jpg" }
+
+func ensureThumb(clip string) {
+	thumb := thumbPath(clip)
+	if fi, err := os.Stat(thumb); err == nil {
+		if ci, err := os.Stat(clip); err == nil && fi.ModTime().After(ci.ModTime()) {
+			return
+		}
+	}
+	exec.Command("ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-ss", "0.5", "-i", clip, "-frames:v", "1",
+		"-vf", "scale=160:-2", "-q:v", "5", thumb).Run()
+}
+
+func generateThumbs() {
+	for _, c := range listClips() {
+		ensureThumb(c)
+	}
+}
+
 func renderIndex(w http.ResponseWriter) {
 	clips := listClips()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8">
+	io.WriteString(w, `<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>camcorder</title>
-<style>body{background:#111;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:20px}
+<style>
+body{background:#111;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:20px}
 h1{font-size:20px;margin:0 0 4px}a{color:#6cf;text-decoration:none}
-ul{padding:0;margin:16px 0}.row{display:flex;gap:12px;justify-content:space-between;
-align-items:center;border-bottom:1px solid #333;padding:10px 0}
-.meta{color:#888;font-size:12px}button{background:#a22;color:#fff;border:0;padding:6px 10px;border-radius:4px}
-img{border:1px solid #333;border-radius:6px;image-rendering:pixelated;width:320px;max-width:100%}</style>
-</head><body><h1>camcorder</h1><p class="meta">%d clip(s)</p>
-<img id="snap" src="/snapshot.jpg" alt="preview">
-<script>setInterval(function(){document.getElementById('snap').src='/snapshot.jpg?'+Date.now()},1500)</script>
-<ul>`, len(clips))
+ul{padding:0;margin:16px 0;list-style:none}
+.row{display:flex;gap:14px;align-items:center;border-bottom:1px solid #333;padding:10px 0}
+.meta{color:#888;font-size:12px}
+.thumb{width:160px;border:1px solid #333;border-radius:6px;display:block}
+.ph{width:160px;height:120px;display:flex;align-items:center;justify-content:center;
+background:#1c1c22;border:1px solid #333;border-radius:6px;font-size:32px;color:#444}
+.info{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+button{background:#a22;color:#fff;border:0;padding:6px 10px;border-radius:4px}
+.live{width:320px;max-width:100%;image-rendering:pixelated;border:1px solid #333;border-radius:6px}
+</style></head><body><h1>camcorder</h1>`)
+	fmt.Fprintf(w, `<p class="meta">%d clip(s)</p>`, len(clips))
+	io.WriteString(w, `<img class="live" src="/stream.mjpg" alt="live"><ul>`)
 	for _, c := range clips {
 		name := filepath.Base(c)
 		size := int64(0)
 		if fi, err := os.Stat(c); err == nil {
 			size = fi.Size()
 		}
-		fmt.Fprintf(w, `<li><div class="row"><a href="/play/%s">&#9654;</a> <a href="/clips/%s">%s</a>`+
-			`<span class="meta">%.1f MB</span>`+
-			`<form method="post" action="/delete" onsubmit="return confirm('Delete %s?')">`+
-			`<input type="hidden" name="name" value="%s"><button>delete</button></form></div></li>`,
-			html.EscapeString(name), html.EscapeString(name), html.EscapeString(name),
-			float64(size)/1048576, html.EscapeString(name), html.EscapeString(name))
+		io.WriteString(w, `<li><div class="row">`)
+		if fileExists(thumbPath(c)) {
+			fmt.Fprintf(w, `<a href="/play/%s"><img class="thumb" src="/thumb/%s" alt=""></a>`,
+				html.EscapeString(name), html.EscapeString(name))
+		} else {
+			fmt.Fprintf(w, `<a href="/play/%s"><span class="ph">&#9654;</span></a>`, html.EscapeString(name))
+		}
+		fmt.Fprintf(w, `<div class="info"><a href="/play/%s">%s</a><br><span class="meta">%.1f MB</span></div>`,
+			html.EscapeString(name), html.EscapeString(name), float64(size)/1048576)
+		fmt.Fprintf(w, `<a href="/clips/%s">download</a>`, html.EscapeString(name))
+		fmt.Fprintf(w, `<form method="post" action="/delete" onsubmit="return confirm('Delete %s?')">`+
+			`<input type="hidden" name="name" value="%s"><button>delete</button></form>`,
+			html.EscapeString(name), html.EscapeString(name))
+		io.WriteString(w, `</div></li>`)
 	}
-	fmt.Fprint(w, `</ul></body></html>`)
+	io.WriteString(w, `</ul></body></html>`)
 }
 
 func ensureCert(dir string) (string, string, error) {
@@ -1436,13 +1471,10 @@ func fileExists(p string) bool {
 }
 
 var latestFrame atomic.Value // []byte, most recent RGB565 preview frame
+var latestJPEG atomic.Value  // []byte, 5 fps JPEG for the MJPEG stream
+var streamClients int32
 
-func snapshotJPEG(w io.Writer) bool {
-	v := latestFrame.Load()
-	if v == nil {
-		return false
-	}
-	frame := v.([]byte)
+func frameRGBA(frame []byte) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, CAPW, CAPH))
 	for y := 0; y < CAPH; y++ {
 		for x := 0; x < CAPW; x++ {
@@ -1456,7 +1488,47 @@ func snapshotJPEG(w io.Writer) bool {
 			})
 		}
 	}
-	return jpeg.Encode(w, img, &jpeg.Options{Quality: 80}) == nil
+	return img
+}
+
+func encodeFrameJPEG(frame []byte) []byte {
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, frameRGBA(frame), &jpeg.Options{Quality: 70}); err != nil {
+		return nil
+	}
+	return b.Bytes()
+}
+
+func snapshotJPEG(w io.Writer) bool {
+	v := latestFrame.Load()
+	if v == nil {
+		return false
+	}
+	jpg := encodeFrameJPEG(v.([]byte))
+	if jpg == nil {
+		return false
+	}
+	_, err := w.Write(jpg)
+	return err == nil
+}
+
+// startStreamEncoder encodes the latest preview frame at 5 fps, but only while
+// at least one MJPEG client is connected.
+func startStreamEncoder() {
+	go func() {
+		for range time.Tick(200 * time.Millisecond) {
+			if atomic.LoadInt32(&streamClients) == 0 {
+				continue
+			}
+			v := latestFrame.Load()
+			if v == nil {
+				continue
+			}
+			if jpg := encodeFrameJPEG(v.([]byte)); jpg != nil {
+				latestJPEG.Store(jpg)
+			}
+		}
+	}()
 }
 
 func newMux() *http.ServeMux {
@@ -1487,6 +1559,41 @@ func newMux() *http.ServeMux {
 		}
 		w.Header().Set("Content-Disposition", "inline")
 		http.ServeFile(w, r, p)
+	})
+	mux.HandleFunc("/thumb/", func(w http.ResponseWriter, r *http.Request) {
+		name := filepath.Base(r.URL.Path)
+		p := filepath.Join(clipsDir, name+".jpg")
+		if !strings.HasPrefix(p, clipsDir) || !fileExists(p) {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=60")
+		http.ServeFile(w, r, p)
+	})
+	mux.HandleFunc("/stream.mjpg", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&streamClients, 1)
+		defer atomic.AddInt32(&streamClients, -1)
+		w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+		w.Header().Set("Cache-Control", "no-store")
+		fl, _ := w.(http.Flusher)
+		for {
+			if v := latestJPEG.Load(); v != nil {
+				jpg := v.([]byte)
+				fmt.Fprintf(w, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(jpg))
+				if _, err := w.Write(jpg); err != nil {
+					return
+				}
+				io.WriteString(w, "\r\n")
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
 	})
 	mux.HandleFunc("/snapshot.jpg", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/jpeg")
@@ -1539,6 +1646,7 @@ func startHTTP() {
 	}
 	user := envOr("CAMCORDER_USER", "camcorder")
 	handler := basicAuth(user, pass, newMux())
+	startStreamEncoder()
 
 	if addr := os.Getenv("CAMCORDER_HTTPS"); addr != "" {
 		dir := envOr("CAMCORDER_CERT_DIR", "/var/lib/camcorder")
@@ -1605,6 +1713,7 @@ func main() {
 	startHTTP()
 
 	clips = listClips()
+	go generateThumbs()
 	startLive(false)
 
 	meterTick := time.NewTicker(100 * time.Millisecond)
