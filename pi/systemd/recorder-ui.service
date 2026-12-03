@@ -1,0 +1,15 @@
+[Unit]
+Description=Recorder UI (touchscreen camcorder)
+After=multi-user.target
+
+[Service]
+Type=simple
+User=camcorder
+SupplementaryGroups=video input audio
+Environment=CAMCORDER_CLIPS=/var/lib/camcorder/clips
+ExecStart=/opt/camcorder/camcorder
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

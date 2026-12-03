@@ -1,0 +1,16 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  arm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Build (linux/armv7)
+        run: GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o camcorder ./app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camcorder-armv7
+          path: camcorder
