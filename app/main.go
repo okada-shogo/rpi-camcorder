@@ -123,7 +123,7 @@ var font = map[rune][7]uint8{
 }
 
 func put(x, y int, c uint16) {
-	if x < 0 || x >= W || y < 0 || y >= H {
+	if x < 0 || x >= W || y < 0 || y >= H || y < clipY0 || y >= clipY1 {
 		return
 	}
 	i := (y*W + x) * 2
@@ -522,11 +522,33 @@ var (
 	lastTap   = "-"
 	status    = "READY"
 	signal    bool
-	clips     []string
-	scroll    int
-	curClip   string
-	clipBase  string
+	clips      []string
+	listOffset int
+	curClip    string
+	clipBase   string
 )
+
+// clip window used so partially-scrolled rows are cut off cleanly
+var clipY0, clipY1 = 0, H
+
+// All capture lifecycle work is serialised on this worker goroutine so the UI
+// thread never blocks on process start/stop (ffmpeg can take ~2s to exit).
+var capQ = make(chan func(), 16)
+
+func init() {
+	go func() {
+		for f := range capQ {
+			f()
+		}
+	}()
+}
+
+func enqueue(f func()) {
+	select {
+	case capQ <- f:
+	default:
+	}
+}
 
 func listClips() []string {
 	var all []string
@@ -544,10 +566,15 @@ func listClips() []string {
 	return all
 }
 
+var liveMu sync.Mutex
+
 func stopLive() {
-	if live != nil {
-		live.Close()
-		live = nil
+	liveMu.Lock()
+	j := live
+	live = nil
+	liveMu.Unlock()
+	if j != nil {
+		j.Close()
 	}
 }
 
@@ -557,6 +584,7 @@ type player struct {
 	dur    float64
 	frames int
 	paused bool
+	done   bool
 	job    *job
 }
 
@@ -586,6 +614,7 @@ func stopPlayback() {
 }
 
 func startPlaybackAt(path string, ss float64) {
+	opening := curMode != modePlay
 	stopLive()
 	stopPlayback()
 	drainFrames()
@@ -594,6 +623,10 @@ func startPlaybackAt(path string, ss float64) {
 	if err != nil {
 		enterList()
 		return
+	}
+	if opening {
+		// clear the stale list graphics before the first frame arrives
+		fillRect(PVX, PVY, PVW, PVH, colBG)
 	}
 	p := &player{path: path, dur: dur, frames: int(ss * 30), job: j}
 	pl = p
@@ -610,7 +643,13 @@ func startPlaybackAt(path string, ss float64) {
 	})
 }
 
-func play(path string) { startPlaybackAt(path, 0) }
+func play(path string) {
+	curClip = path
+	curMode = modePlay
+	status = "PLAY"
+	fillRect(PVX, PVY, PVW, PVH, colBG)
+	enqueue(func() { startPlaybackAt(path, 0) })
+}
 
 func (p *player) elapsed() float64 {
 	if p == nil {
@@ -665,24 +704,71 @@ func startLive(record bool) {
 	go pumpFrames(j, frames, nil)
 }
 
-func stopRecording() {
-	startLive(false)
+func startRecordingAsync() {
+	stopLive()
+	stopPlayback()
+	drainFrames()
+	j, err := ffmpegPipe(videoArgs(clipBase + "_v.mp4"))
+	if err != nil {
+		status = "CAP ERR"
+		signal = false
+		recording = false
+		return
+	}
+	liveMu.Lock()
+	live = j
+	liveMu.Unlock()
+	signal = true
+	go pumpFrames(j, frames, nil)
+}
+
+func stopRecordingAsync() {
+	stopLive()
 	if audio != nil {
 		audio.stopFile()
 	}
 	v := clipBase + "_v.mp4"
 	a := clipBase + "_a.wav"
 	final := clipBase + ".mp4"
-	saving = true
-	status = "SAVING"
-	go func() {
-		mux(v, a, final)
-		os.Remove(v)
-		os.Remove(a)
-		saving = false
-		status = "READY"
-		clips = listClips()
-	}()
+	mux(v, a, final)
+	os.Remove(v)
+	os.Remove(a)
+	clips = listClips()
+	saving = false
+	status = "READY"
+
+	j, err := ffmpegPipe(videoArgs(""))
+	if err == nil {
+		liveMu.Lock()
+		live = j
+		liveMu.Unlock()
+		signal = true
+		go pumpFrames(j, frames, nil)
+	}
+}
+
+// toggleRecord flips REC/STOP without blocking the UI thread.
+func toggleRecord() {
+	if saving {
+		return
+	}
+	if recording {
+		recording = false
+		status = "SAVING"
+		saving = true
+		drawUI()
+		go stopRecordingAsync()
+		return
+	}
+	os.MkdirAll(clipsDir, 0755)
+	clipBase = filepath.Join(clipsDir, "clip_"+time.Now().Format("20060102_150405"))
+	recording = true
+	status = "REC"
+	if audio != nil {
+		audio.startFile(clipBase + "_a.wav")
+	}
+	drawUI()
+	go startRecordingAsync()
 }
 
 func mux(video, audioPath, out string) error {
@@ -694,11 +780,13 @@ func mux(video, audioPath, out string) error {
 }
 
 func enterList() {
-	stopLive()
-	stopPlayback()
-	drainFrames()
+	enqueue(func() {
+		stopLive()
+		stopPlayback()
+		drainFrames()
+	})
 	clips = listClips()
-	scroll = 0
+	listOffset = 0
 	curMode = modeList
 	status = "CLIPS"
 	signal = false
@@ -757,11 +845,19 @@ func seekRel(d float64) {
 	if ss < 0 {
 		ss = 0
 	}
-	startPlaybackAt(pl.path, ss)
+	path := pl.path
+	enqueue(func() { startPlaybackAt(path, ss) })
 }
 
 func togglePause() {
-	if pl == nil || pl.job == nil || pl.job.cmd == nil || pl.job.cmd.Process == nil {
+	if pl == nil {
+		return
+	}
+	if pl.done {
+		startPlaybackAt(pl.path, 0)
+		return
+	}
+	if pl.job == nil || pl.job.cmd == nil || pl.job.cmd.Process == nil {
 		return
 	}
 	if pl.paused {
@@ -787,6 +883,9 @@ func drawProgress() {
 	if pl.dur > 0 {
 		frac = el / pl.dur
 	}
+	if pl.done {
+		frac = 1
+	}
 	if frac > 1 {
 		frac = 1
 	}
@@ -801,6 +900,18 @@ func drawProgress() {
 		t = fmt.Sprintf("%s / --:--", fmtTime(el))
 	}
 	centerIn(t, W/2, BAR_Y+19, 1, colText)
+}
+
+func drawRow(idx, y int) {
+	name := strings.TrimSuffix(filepath.Base(clips[idx]), filepath.Ext(clips[idx]))
+	name = strings.TrimPrefix(name, "clip_")
+	fillRect(20, y, 440, 50, rgb(34, 34, 42))
+	rectOutline(20, y, 440, 50, 2, colDim)
+	playIcon(34, y+12, 24, colGreen)
+	drawText(name, 70, y+8, 2, colText)
+	if fi, err := os.Stat(clips[idx]); err == nil {
+		drawText(fmt.Sprintf("%d MB", fi.Size()/1048576), 70, y+28, 1, colDim)
+	}
 }
 
 func drawUI() {
@@ -847,12 +958,22 @@ func drawUI() {
 		if len(clips) == 0 {
 			centerIn("NO CLIPS", W/2, 140, 2, colDim)
 		}
+		const rowH = 56
+		maxOff := (len(clips) - 3) * rowH
+		if maxOff < 0 {
+			maxOff = 0
+		}
+		if listOffset > maxOff {
+			listOffset = maxOff
+		}
+		first := listOffset / rowH
+		frac := listOffset % rowH
 		if len(clips) > 0 {
-			end := scroll + 3
+			end := first + 3
 			if end > len(clips) {
 				end = len(clips)
 			}
-			drawText(fmt.Sprintf("%d-%d / %d", scroll+1, end, len(clips)), 296, 20, 2, colDim)
+			drawText(fmt.Sprintf("%d-%d / %d", first+1, end, len(clips)), 296, 20, 2, colDim)
 			if len(clips) > 3 {
 				const sbX, sbY, sbW, sbH = 466, 48, 6, 184
 				fillRect(sbX, sbY, sbW, sbH, rgb(45, 45, 45))
@@ -860,33 +981,22 @@ func drawUI() {
 				if thumbH < 16 {
 					thumbH = 16
 				}
-				maxScroll := len(clips) - 3
 				off := 0
-				if maxScroll > 0 {
-					off = scroll * (sbH - thumbH) / maxScroll
+				if maxOff > 0 {
+					off = listOffset * (sbH - thumbH) / maxOff
 				}
 				fillRect(sbX, sbY+off, sbW, thumbH, colDim)
 			}
 		}
-		const rows = 3
-		const rowH = 56
-		for i := 0; i < rows; i++ {
-			idx := scroll + i
+		clipY0, clipY1 = 48, 240
+		for i := 0; i <= 4; i++ {
+			idx := first + i
 			if idx >= len(clips) {
 				break
 			}
-			y := 48 + i*rowH
-			fillRect(20, y, 440, rowH-6, rgb(34, 34, 42))
-			rectOutline(20, y, 440, rowH-6, 2, colDim)
-			playIcon(34, y+12, 24, colGreen)
-			name := strings.TrimSuffix(filepath.Base(clips[idx]), filepath.Ext(clips[idx]))
-			name = strings.TrimPrefix(name, "clip_")
-			drawText(name, 70, y+8, 2, colText)
-			fi, _ := os.Stat(clips[idx])
-			if fi != nil {
-				drawText(fmt.Sprintf("%d MB", fi.Size()/1048576), 70, y+28, 1, colDim)
-			}
+			drawRow(idx, 48+i*rowH-frac)
 		}
+		clipY0, clipY1 = 0, H
 		rectOutline(20, 240, 140, 64, 3, colDim)
 		centerIn("UP", 90, 258, 3, colText)
 		rectOutline(170, 240, 140, 64, 3, colDim)
@@ -906,7 +1016,9 @@ func drawUI() {
 		fillRect(0, BAR_Y, W, H-BAR_Y, colPanel)
 		drawProgress()
 		plabel, pcol := "PAUSE", colAmber
-		if pl != nil && pl.paused {
+		if pl != nil && pl.done {
+			plabel, pcol = "REPLAY", colGreen
+		} else if pl != nil && pl.paused {
 			plabel, pcol = "PLAY", colGreen
 		}
 		button(5, BAR_Y+30, 90, 46, "BACK", 2, colDim)
@@ -928,32 +1040,35 @@ func handleTap(t tap) {
 	switch curMode {
 	case modeLive:
 		if hit(t.x, t.y, 0, BAR_Y, W/2, H-BAR_Y) {
-			if !recording && !saving {
-				startLive(true)
-			}
+			toggleRecord()
 		} else if hit(t.x, t.y, W/2, BAR_Y, W/2, H-BAR_Y) {
 			if recording {
-				stopRecording()
+				toggleRecord()
 			}
 		} else if t.y < BAR_Y {
 			enterList()
 		}
 
 	case modeList:
+		maxOff := (len(clips) - 3) * 56
+		if maxOff < 0 {
+			maxOff = 0
+		}
 		if hit(t.x, t.y, 20, 240, 140, 64) {
-			if scroll > 0 {
-				scroll--
+			listOffset -= 56
+			if listOffset < 0 {
+				listOffset = 0
 			}
 		} else if hit(t.x, t.y, 170, 240, 140, 64) {
-			if scroll+3 < len(clips) {
-				scroll++
+			listOffset += 56
+			if listOffset > maxOff {
+				listOffset = maxOff
 			}
 		} else if hit(t.x, t.y, 320, 240, 140, 64) {
 			startLive(false)
 		} else if t.y >= 48 && t.y < 240 {
-			i := (t.y - 48) / 56
-			idx := scroll + i
-			if idx < len(clips) {
+			idx := (t.y - 48 + listOffset) / 56
+			if idx >= 0 && idx < len(clips) {
 				play(clips[idx])
 			}
 		}
@@ -973,7 +1088,8 @@ func handleTap(t tap) {
 				if frac > 1 {
 					frac = 1
 				}
-				startPlaybackAt(pl.path, frac*pl.dur)
+				path, ss := pl.path, frac*pl.dur
+				enqueue(func() { startPlaybackAt(path, ss) })
 			}
 		case hit(t.x, t.y, 5, BAR_Y+30, 90, 46):
 			enterList()
@@ -984,7 +1100,8 @@ func handleTap(t tap) {
 		case hit(t.x, t.y, 290, BAR_Y+30, 90, 46):
 			seekRel(10)
 		case hit(t.x, t.y, 385, BAR_Y+30, 90, 46):
-			startPlaybackAt(pl.path, 0)
+			path := pl.path
+			enqueue(func() { startPlaybackAt(path, 0) })
 		}
 	}
 }
@@ -1023,24 +1140,25 @@ func handleEvent(e tev) bool {
 		dragMoved += absInt(dy) + absInt(e.x-dragX)
 		dragX, dragY = e.x, e.y
 		if curMode == modeList {
-			const rowH = 56
-			changed := false
-			dragAcc += dy
-			for dragAcc <= -rowH/2 {
-				if scroll+3 < len(clips) {
-					scroll++
-					changed = true
-				}
-				dragAcc += rowH
+			if absInt(dy) < 2 {
+				return false
 			}
-			for dragAcc >= rowH/2 {
-				if scroll > 0 {
-					scroll--
-					changed = true
-				}
-				dragAcc -= rowH
+			maxOff := (len(clips) - 3) * 56
+			if maxOff < 0 {
+				maxOff = 0
 			}
-			return changed
+			no := listOffset - dy
+			if no < 0 {
+				no = 0
+			}
+			if no > maxOff {
+				no = maxOff
+			}
+			if no != listOffset {
+				listOffset = no
+				return true
+			}
+			return false
 		}
 		return false
 	case 2: // release
@@ -1048,7 +1166,7 @@ func handleEvent(e tev) bool {
 			return false
 		}
 		dragActive = false
-		if dragMoved < 24 && time.Since(dragT0) < 700*time.Millisecond {
+		if dragMoved < 40 && time.Since(dragT0) < 1500*time.Millisecond {
 			handleTap(tap{e.x, e.y})
 			return true
 		}
@@ -1108,7 +1226,12 @@ func main() {
 			}
 		case p := <-ended:
 			if curMode == modePlay && pl == p {
-				enterList()
+				p.done = true
+				p.paused = true
+				if p.dur > 0 {
+					p.frames = int(p.dur * 30)
+				}
+				status = "END"
 				drawUI()
 			}
 		}
