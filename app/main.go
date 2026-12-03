@@ -13,7 +13,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"os/signal"
+	osignal "os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -952,6 +952,9 @@ func drawProgress() {
 		return
 	}
 	el := pl.elapsed()
+	if scrubbing {
+		el = scrubPos
+	}
 	frac := 0.0
 	if pl.dur > 0 {
 		frac = el / pl.dur
@@ -1213,11 +1216,14 @@ func handleTap(t tap) {
 }
 
 var (
-	dragX, dragY int
-	dragMoved    int
-	dragAcc      int
-	dragT0       time.Time
-	dragActive   bool
+	dragX, dragY   int
+	pressX, pressY int
+	dragMoved      int
+	dragAcc        int
+	dragT0         time.Time
+	dragActive     bool
+	scrubbing      bool
+	scrubPos       float64
 )
 
 func absInt(v int) int {
@@ -1229,47 +1235,61 @@ func absInt(v int) int {
 
 // handleEvent turns press/move/release into taps and drag-scrolling.
 // Returns true when the UI needs a redraw.
+func scrollBy(d int) {
+	maxOff := (len(clips) - 3) * 56
+	if maxOff < 0 {
+		maxOff = 0
+	}
+	no := listOffset + d
+	if no < 0 {
+		no = 0
+	}
+	if no > maxOff {
+		no = maxOff
+	}
+	listOffset = no
+}
+
+func fracAt(x int) float64 {
+	f := float64(x-20) / 440.0
+	if f < 0 {
+		f = 0
+	}
+	if f > 1 {
+		f = 1
+	}
+	return f
+}
+
 func handleEvent(e tev) bool {
 	switch e.kind {
 	case 0: // press
 		dragX, dragY = e.x, e.y
+		pressX, pressY = e.x, e.y
 		dragMoved = 0
-		dragAcc = 0
 		dragT0 = time.Now()
 		dragActive = true
+		if curMode == modePlay && pl != nil && pl.dur > 0 &&
+			e.y >= BAR_Y && e.y < BAR_Y+26 {
+			scrubbing = true
+			scrubPos = fracAt(e.x) * pl.dur
+			return true
+		}
 		return false
 	case 1: // move
 		if !dragActive {
 			return false
 		}
-		if dragMoved == 0 {
-			// first move: re-anchor, since the press coords can be stale
-			dragX, dragY = e.x, e.y
-			return false
+		if scrubbing && pl != nil && pl.dur > 0 {
+			scrubPos = fracAt(e.x) * pl.dur
+			return true
 		}
 		dy := e.y - dragY
 		dragMoved += absInt(dy) + absInt(e.x-dragX)
 		dragX, dragY = e.x, e.y
-		if curMode == modeList {
-			if absInt(dy) < 2 {
-				return false
-			}
-			maxOff := (len(clips) - 3) * 56
-			if maxOff < 0 {
-				maxOff = 0
-			}
-			no := listOffset - dy
-			if no < 0 {
-				no = 0
-			}
-			if no > maxOff {
-				no = maxOff
-			}
-			if no != listOffset {
-				listOffset = no
-				return true
-			}
-			return false
+		if curMode == modeList && absInt(dy) >= 1 {
+			scrollBy(-dy)
+			return true
 		}
 		return false
 	case 2: // release
@@ -1277,6 +1297,22 @@ func handleEvent(e tev) bool {
 			return false
 		}
 		dragActive = false
+		if scrubbing && pl != nil && pl.dur > 0 {
+			scrubbing = false
+			pos := fracAt(e.x) * pl.dur
+			path := pl.path
+			enqueue(func() { startPlaybackAt(path, pos) })
+			return true
+		}
+		// Fallback for sparse touch reporting: use the press -> release travel.
+		dist := absInt(e.x-pressX) + absInt(e.y-pressY)
+		if dragMoved < 40 && dist > 30 {
+			if curMode == modeList {
+				scrollBy(pressY - e.y)
+				return true
+			}
+			return false
+		}
 		if dragMoved < 40 && time.Since(dragT0) < 1500*time.Millisecond {
 			handleTap(tap{e.x, e.y})
 			return true
@@ -1313,7 +1349,7 @@ func main() {
 
 	// Kill children on service stop so the capture device is released.
 	sigc := make(chan os.Signal, 1)
-	signal.Notify(sigc, syscall.SIGTERM, syscall.SIGINT)
+	osignal.Notify(sigc, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		<-sigc
 		stopLive()
