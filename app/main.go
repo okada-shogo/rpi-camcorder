@@ -235,7 +235,13 @@ func mapRaw(rx, ry int) (int, int) {
 
 type tap struct{ x, y int }
 
-func readTouch(ch chan<- tap) {
+// tev: 0 = press, 1 = move, 2 = release
+type tev struct {
+	kind int
+	x, y int
+}
+
+func readTouch(ch chan<- tev) {
 	f, err := os.Open(touch.Name())
 	if err != nil {
 		panic(err)
@@ -243,6 +249,7 @@ func readTouch(ch chan<- tap) {
 	buf := make([]byte, 16*64)
 	var ax, ay int
 	down := false
+	var lastMove time.Time
 	for {
 		n, err := f.Read(buf)
 		if err != nil {
@@ -260,14 +267,29 @@ func readTouch(ch chan<- tap) {
 				ax = int(val)
 			case typ == 3 && code == 1:
 				ay = int(val)
-			case typ == 1 && code == 330:
+			case typ == 0 && code == 0: // SYN_REPORT
+				if down && time.Since(lastMove) > 40*time.Millisecond {
+					x, y := mapRaw(ax, ay)
+					select {
+					case ch <- tev{1, x, y}:
+					default:
+					}
+					lastMove = time.Now()
+				}
+			case typ == 1 && code == 330: // BTN_TOUCH
 				if val == 1 {
 					down = true
+					lastMove = time.Now()
+					x, y := mapRaw(ax, ay)
+					select {
+					case ch <- tev{0, x, y}:
+					default:
+					}
 				} else if val == 0 && down {
 					down = false
 					x, y := mapRaw(ax, ay)
 					select {
-					case ch <- tap{x, y}:
+					case ch <- tev{2, x, y}:
 					default:
 					}
 				}
@@ -825,6 +847,27 @@ func drawUI() {
 		if len(clips) == 0 {
 			centerIn("NO CLIPS", W/2, 140, 2, colDim)
 		}
+		if len(clips) > 0 {
+			end := scroll + 3
+			if end > len(clips) {
+				end = len(clips)
+			}
+			drawText(fmt.Sprintf("%d-%d / %d", scroll+1, end, len(clips)), 296, 20, 2, colDim)
+			if len(clips) > 3 {
+				const sbX, sbY, sbW, sbH = 466, 48, 6, 184
+				fillRect(sbX, sbY, sbW, sbH, rgb(45, 45, 45))
+				thumbH := sbH * 3 / len(clips)
+				if thumbH < 16 {
+					thumbH = 16
+				}
+				maxScroll := len(clips) - 3
+				off := 0
+				if maxScroll > 0 {
+					off = scroll * (sbH - thumbH) / maxScroll
+				}
+				fillRect(sbX, sbY+off, sbW, thumbH, colDim)
+			}
+		}
 		const rows = 3
 		const rowH = 56
 		for i := 0; i < rows; i++ {
@@ -946,6 +989,74 @@ func handleTap(t tap) {
 	}
 }
 
+var (
+	dragX, dragY int
+	dragMoved    int
+	dragAcc      int
+	dragT0       time.Time
+	dragActive   bool
+)
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// handleEvent turns press/move/release into taps and drag-scrolling.
+// Returns true when the UI needs a redraw.
+func handleEvent(e tev) bool {
+	switch e.kind {
+	case 0: // press
+		dragX, dragY = e.x, e.y
+		dragMoved = 0
+		dragAcc = 0
+		dragT0 = time.Now()
+		dragActive = true
+		return false
+	case 1: // move
+		if !dragActive {
+			return false
+		}
+		dy := e.y - dragY
+		dragMoved += absInt(dy) + absInt(e.x-dragX)
+		dragX, dragY = e.x, e.y
+		if curMode == modeList {
+			const rowH = 56
+			changed := false
+			dragAcc += dy
+			for dragAcc <= -rowH/2 {
+				if scroll+3 < len(clips) {
+					scroll++
+					changed = true
+				}
+				dragAcc += rowH
+			}
+			for dragAcc >= rowH/2 {
+				if scroll > 0 {
+					scroll--
+					changed = true
+				}
+				dragAcc -= rowH
+			}
+			return changed
+		}
+		return false
+	case 2: // release
+		if !dragActive {
+			return false
+		}
+		dragActive = false
+		if dragMoved < 24 && time.Since(dragT0) < 700*time.Millisecond {
+			handleTap(tap{e.x, e.y})
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 func main() {
 	if err := openFB(); err != nil {
 		fmt.Fprintln(os.Stderr, "fb:", err)
@@ -962,7 +1073,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	taps := make(chan tap, 4)
+	taps := make(chan tev, 16)
 	frames = make(chan []byte, 2)
 	ended = make(chan *player, 1)
 	go readTouch(taps)
@@ -979,8 +1090,9 @@ func main() {
 	for {
 		select {
 		case t := <-taps:
-			handleTap(t)
-			drawUI()
+			if handleEvent(t) {
+				drawUI()
+			}
 		case f := <-frames:
 			if curMode == modeLive || curMode == modePlay {
 				blitPreview(f)
