@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -131,20 +132,37 @@ func put(x, y int, c uint16) {
 	fb[i+1] = byte(c >> 8)
 }
 
+var fbRow = make([]byte, W*2)
+
 func fillRect(x, y, w, h int, c uint16) {
+	if x < 0 {
+		w += x
+		x = 0
+	}
+	if y < 0 {
+		h += y
+		y = 0
+	}
+	if x+w > W {
+		w = W - x
+	}
+	if y+h > H {
+		h = H - y
+	}
+	if w <= 0 || h <= 0 {
+		return
+	}
+	n := w * 2
+	for i := 0; i < n; i += 2 {
+		fbRow[i] = byte(c)
+		fbRow[i+1] = byte(c >> 8)
+	}
 	for yy := y; yy < y+h; yy++ {
-		if yy < 0 || yy >= H {
+		if yy < clipY0 || yy >= clipY1 {
 			continue
 		}
-		base := yy * W
-		for xx := x; xx < x+w; xx++ {
-			if xx < 0 || xx >= W {
-				continue
-			}
-			i := (base + xx) * 2
-			fb[i] = byte(c)
-			fb[i+1] = byte(c >> 8)
-		}
+		off := (yy*W + x) * 2
+		copy(fb[off:off+n], fbRow[:n])
 	}
 }
 
@@ -249,6 +267,7 @@ func readTouch(ch chan<- tev) {
 	buf := make([]byte, 16*64)
 	var ax, ay int
 	down := false
+	pendingPress := false
 	var lastMove time.Time
 	for {
 		n, err := f.Read(buf)
@@ -268,23 +287,28 @@ func readTouch(ch chan<- tev) {
 			case typ == 3 && code == 1:
 				ay = int(val)
 			case typ == 0 && code == 0: // SYN_REPORT
-				if down && time.Since(lastMove) > 40*time.Millisecond {
-					x, y := mapRaw(ax, ay)
-					select {
-					case ch <- tev{1, x, y}:
-					default:
+				if down {
+					if pendingPress {
+						pendingPress = false
+						x, y := mapRaw(ax, ay)
+						select {
+						case ch <- tev{0, x, y}:
+						default:
+						}
+						lastMove = time.Now()
+					} else if time.Since(lastMove) > 40*time.Millisecond {
+						x, y := mapRaw(ax, ay)
+						select {
+						case ch <- tev{1, x, y}:
+						default:
+						}
+						lastMove = time.Now()
 					}
-					lastMove = time.Now()
 				}
 			case typ == 1 && code == 330: // BTN_TOUCH
 				if val == 1 {
 					down = true
-					lastMove = time.Now()
-					x, y := mapRaw(ax, ay)
-					select {
-					case ch <- tev{0, x, y}:
-					default:
-					}
+					pendingPress = true
 				} else if val == 0 && down {
 					down = false
 					x, y := mapRaw(ax, ay)
@@ -300,8 +324,9 @@ func readTouch(ch chan<- tev) {
 
 // ---- video jobs ------------------------------------------------------------
 type job struct {
-	cmd *exec.Cmd
-	out io.ReadCloser
+	cmd      *exec.Cmd
+	out      io.ReadCloser
+	finalize bool
 }
 
 func (j *job) Close() {
@@ -312,7 +337,11 @@ func (j *job) Close() {
 		j.out.Close()
 	}
 	if j.cmd.Process != nil {
-		j.cmd.Process.Signal(os.Interrupt)
+		if j.finalize {
+			j.cmd.Process.Signal(os.Interrupt)
+		} else {
+			j.cmd.Process.Kill()
+		}
 	}
 	done := make(chan struct{})
 	go func() { j.cmd.Wait(); close(done) }()
@@ -327,7 +356,7 @@ func (j *job) Close() {
 	j.cmd = nil
 }
 
-func ffmpegPipe(args []string) (*job, error) {
+func ffmpegPipe(args []string, finalize bool) (*job, error) {
 	cmd := exec.Command("ffmpeg", args...)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -336,7 +365,7 @@ func ffmpegPipe(args []string) (*job, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &job{cmd: cmd, out: out}, nil
+	return &job{cmd: cmd, out: out, finalize: finalize}, nil
 }
 
 func videoArgs(recPath string) []string {
@@ -347,9 +376,11 @@ func videoArgs(recPath string) []string {
 		"-video_size", "720x480", "-framerate", "30", "-i", "/dev/video0"}
 	if recPath != "" {
 		// VC4 hardware H.264. yuv420p is required: nv12 corrupts the bottom half.
+		// Use MKV as the recording buffer: MP4 +faststart needs a final rewrite
+		// that stalls this live two-output pipeline and wedges the codec.
 		args = append(args,
 			"-map", "0:v", "-c:v", "h264_v4l2m2m", "-pix_fmt", "yuv420p",
-			"-b:v", "4M", "-g", "30", "-f", "mp4", "-movflags", "+faststart", recPath)
+			"-b:v", "4M", "-g", "30", "-f", "matroska", recPath)
 	}
 	args = append(args,
 		"-map", "0:v", "-vf", "scale=320:240",
@@ -484,6 +515,25 @@ func writeWavHeader(w io.Writer, dataLen int64) {
 	w.Write(h)
 }
 
+func (a *audioRec) Close() {
+	if a == nil || a.cmd == nil || a.cmd.Process == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.wav != nil {
+		f := a.wav
+		n := a.n
+		a.wav = nil
+		f.Seek(0, 0)
+		writeWavHeader(f, n)
+		f.Close()
+	}
+	a.mu.Unlock()
+	a.cmd.Process.Kill()
+	a.cmd.Wait()
+	a.cmd = nil
+}
+
 func (a *audioRec) startFile(path string) error {
 	f, err := os.Create(path)
 	if err != nil {
@@ -517,9 +567,10 @@ var (
 	live      *job
 	pl        *player
 	audio     *audioRec
-	recording bool
-	saving    bool
-	lastTap   = "-"
+	recording  bool
+	saving     bool
+	statusOnly bool
+	lastTap    = "-"
 	status    = "READY"
 	signal    bool
 	clips      []string
@@ -533,6 +584,8 @@ var clipY0, clipY1 = 0, H
 
 // All capture lifecycle work is serialised on this worker goroutine so the UI
 // thread never blocks on process start/stop (ffmpeg can take ~2s to exit).
+var uiDirty = make(chan struct{}, 1)
+
 var capQ = make(chan func(), 16)
 
 func init() {
@@ -556,7 +609,7 @@ func listClips() []string {
 		m, _ := filepath.Glob(filepath.Join(clipsDir, pat))
 		for _, p := range m {
 			b := filepath.Base(p)
-			if strings.Contains(b, "_v.mp4") || strings.Contains(b, "_a.wav") {
+			if strings.Contains(b, "_v.mkv") || strings.Contains(b, "_v.mp4") || strings.Contains(b, "_a.wav") {
 				continue
 			}
 			all = append(all, p)
@@ -619,7 +672,7 @@ func startPlaybackAt(path string, ss float64) {
 	stopPlayback()
 	drainFrames()
 	dur := ffprobeDuration(path)
-	j, err := ffmpegPipe(playArgs(path, ss))
+	j, err := ffmpegPipe(playArgs(path, ss), false)
 	if err != nil {
 		enterList()
 		return
@@ -680,9 +733,9 @@ func startLive(record bool) {
 	if record {
 		os.MkdirAll(clipsDir, 0755)
 		clipBase = filepath.Join(clipsDir, "clip_"+time.Now().Format("20060102_150405"))
-		path = clipBase + "_v.mp4"
+		path = clipBase + "_v.mkv"
 	}
-	j, err := ffmpegPipe(videoArgs(path))
+	j, err := ffmpegPipe(videoArgs(path), path != "")
 	if err != nil {
 		status = "CAP ERR"
 		signal = false
@@ -708,7 +761,7 @@ func startRecordingAsync() {
 	stopLive()
 	stopPlayback()
 	drainFrames()
-	j, err := ffmpegPipe(videoArgs(clipBase + "_v.mp4"))
+	j, err := ffmpegPipe(videoArgs(clipBase+"_v.mkv"), true)
 	if err != nil {
 		status = "CAP ERR"
 		signal = false
@@ -727,23 +780,29 @@ func stopRecordingAsync() {
 	if audio != nil {
 		audio.stopFile()
 	}
-	v := clipBase + "_v.mp4"
+	v := clipBase + "_v.mkv"
 	a := clipBase + "_a.wav"
 	final := clipBase + ".mp4"
-	mux(v, a, final)
-	os.Remove(v)
-	os.Remove(a)
-	clips = listClips()
-	saving = false
-	status = "READY"
 
-	j, err := ffmpegPipe(videoArgs(""))
+	// Bring the preview back immediately, before the mux.
+	j, err := ffmpegPipe(videoArgs(""), false)
 	if err == nil {
 		liveMu.Lock()
 		live = j
 		liveMu.Unlock()
 		signal = true
 		go pumpFrames(j, frames, nil)
+	}
+
+	mux(v, a, final)
+	os.Remove(v)
+	os.Remove(a)
+	clips = listClips()
+	saving = false
+	status = "READY"
+	select {
+	case uiDirty <- struct{}{}:
+	default:
 	}
 }
 
@@ -756,7 +815,7 @@ func toggleRecord() {
 		recording = false
 		status = "SAVING"
 		saving = true
-		drawUI()
+		statusOnly = true
 		go stopRecordingAsync()
 		return
 	}
@@ -767,7 +826,7 @@ func toggleRecord() {
 	if audio != nil {
 		audio.startFile(clipBase + "_a.wav")
 	}
-	drawUI()
+	statusOnly = true
 	go startRecordingAsync()
 }
 
@@ -776,7 +835,22 @@ func mux(video, audioPath, out string) error {
 		"-i", video, "-i", audioPath,
 		"-c:v", "copy", "-af", "volume=" + strconv.FormatFloat(GAIN_DB, 'f', 0, 64) + "dB",
 		"-c:a", "aac", "-b:a", "128k", "-shortest", out}
-	return exec.Command("ffmpeg", args...).Run()
+	cmd := exec.Command("ffmpeg", args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(45 * time.Second):
+		if cmd.Process != nil {
+			cmd.Process.Kill()
+		}
+		<-done
+		return fmt.Errorf("mux timeout")
+	}
 }
 
 func enterList() {
@@ -794,8 +868,8 @@ func enterList() {
 
 // ---- UI --------------------------------------------------------------------
 func drawMeter() {
-	const mx, my, mw, mh = 60, 112, 16, 120
-	fillRect(mx, my, mw, mh, colPanel)
+	const mx, my, mw, mh = 10, 241, 220, 8
+	fillRect(mx, my, mw, mh, rgb(45, 45, 45))
 	rectOutline(mx, my, mw, mh, 1, colDim)
 	db := float64(atomic.LoadInt32(&audioLevel)) / 100.0
 	if math.IsInf(db, 0) || math.IsNaN(db) || db < -60 {
@@ -804,19 +878,18 @@ func drawMeter() {
 	if db > 0 {
 		db = 0
 	}
-	h := int((db + 60) / 60 * float64(mh-4))
-	for i := 0; i < h; i++ {
-		y := my + mh - 2 - i
-		frac := float64(i) / float64(mh-4)
+	w := int((db + 60) / 60 * float64(mw-2))
+	for i := 0; i < w; i++ {
+		frac := float64(i) / float64(mw-2)
 		c := colGreen
 		if frac > 0.82 {
 			c = colRed
 		} else if frac > 0.62 {
 			c = colAmber
 		}
-		fillRect(mx+2, y, mw-4, 1, c)
+		fillRect(mx+1+i, my+1, 1, mh-2, c)
 	}
-	drawText("AUD", mx-4, my-10, 1, colDim)
+	drawText("AUD", mx+mw+6, my+1, 1, colDim)
 }
 
 func playIcon(x, y, s int, c uint16) {
@@ -914,6 +987,38 @@ func drawRow(idx, y int) {
 	}
 }
 
+func drawRecFrame() {
+	if !recording {
+		return
+	}
+	const t = 3
+	fillRect(PVX, PVY, PVW, t, colRed)
+	fillRect(PVX, PVY+PVH-t, PVW, t, colRed)
+	fillRect(PVX, PVY, t, PVH, colRed)
+	fillRect(PVX+PVW-t, PVY, t, PVH, colRed)
+}
+
+func drawStatus() {
+	fillRect(0, 0, PVX, BAR_Y, colBG)
+	sc := colText
+	if recording {
+		sc = colRed
+	}
+	drawText(status, 6, 6, 2, sc)
+	drawText(lastTap, 6, 30, 1, colDim)
+	drawText(fmt.Sprintf("CLIPS %d", len(clips)), 6, 46, 1, colDim)
+	drawText("TAP", 6, 62, 1, colDim)
+	drawText("PREVIEW", 6, 72, 1, colDim)
+	drawText("FOR", 6, 82, 1, colDim)
+	drawText("CLIPS", 6, 92, 1, colDim)
+	if recording {
+		fillRect(W-24, 6, 14, 14, colRed)
+	} else {
+		fillRect(W-24, 6, 14, 14, colPanel)
+	}
+	drawRecFrame()
+}
+
 func drawUI() {
 	if curMode == modePlay {
 		// keep the frozen video frame; only clear the side margins
@@ -952,6 +1057,7 @@ func drawUI() {
 			fillRect(W-24, 6, 14, 14, colRed)
 		}
 		drawMeter()
+		drawRecFrame()
 
 	case modeList:
 		drawText("CLIPS", 20, 12, 3, colText)
@@ -1021,11 +1127,11 @@ func drawUI() {
 		} else if pl != nil && pl.paused {
 			plabel, pcol = "PLAY", colGreen
 		}
-		button(5, BAR_Y+30, 90, 46, "BACK", 2, colDim)
+		button(5, BAR_Y+30, 90, 46, "BACK", 2, colText)
 		button(100, BAR_Y+30, 90, 46, "-10", 3, colText)
 		button(195, BAR_Y+30, 90, 46, plabel, 2, pcol)
 		button(290, BAR_Y+30, 90, 46, "+10", 3, colText)
-		button(385, BAR_Y+30, 90, 46, "RESTART", 2, colDim)
+		button(385, BAR_Y+30, 90, 46, "RESTART", 2, colText)
 	}
 }
 
@@ -1136,6 +1242,11 @@ func handleEvent(e tev) bool {
 		if !dragActive {
 			return false
 		}
+		if dragMoved == 0 {
+			// first move: re-anchor, since the press coords can be stale
+			dragX, dragY = e.x, e.y
+			return false
+		}
 		dy := e.y - dragY
 		dragMoved += absInt(dy) + absInt(e.x-dragX)
 		dragX, dragY = e.x, e.y
@@ -1200,6 +1311,19 @@ func main() {
 		audio = a
 	}
 
+	// Kill children on service stop so the capture device is released.
+	sigc := make(chan os.Signal, 1)
+	signal.Notify(sigc, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigc
+		stopLive()
+		stopPlayback()
+		if audio != nil {
+			audio.Close()
+		}
+		os.Exit(0)
+	}()
+
 	clips = listClips()
 	startLive(false)
 
@@ -1209,11 +1333,23 @@ func main() {
 		select {
 		case t := <-taps:
 			if handleEvent(t) {
-				drawUI()
+				if statusOnly {
+					statusOnly = false
+					drawStatus()
+				} else {
+					drawUI()
+				}
+			}
+		case <-uiDirty:
+			if curMode == modeLive {
+				drawStatus()
 			}
 		case f := <-frames:
 			if curMode == modeLive || curMode == modePlay {
 				blitPreview(f)
+				if curMode == modeLive {
+					drawRecFrame()
+				}
 				if curMode == modePlay && pl != nil && !pl.paused {
 					pl.frames++
 				}
