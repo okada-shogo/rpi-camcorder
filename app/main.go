@@ -447,11 +447,12 @@ func drainFrames() {
 var audioLevel int32 = -9000
 
 type audioRec struct {
-	mu  sync.Mutex
-	cmd *exec.Cmd
-	out io.ReadCloser
-	wav *os.File
-	n   int64
+	mu      sync.Mutex
+	arec    *exec.Cmd
+	arecOut io.ReadCloser
+	enc     *exec.Cmd
+	encIn   io.WriteCloser
+	path    string
 }
 
 func startAudio() (*audioRec, error) {
@@ -464,7 +465,7 @@ func startAudio() (*audioRec, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	a := &audioRec{cmd: cmd, out: out}
+	a := &audioRec{arec: cmd, arecOut: out}
 	go a.run()
 	return a, nil
 }
@@ -490,7 +491,7 @@ func (a *audioRec) run() {
 	buf := make([]byte, 8192)
 	smooth := -60.0
 	for {
-		n, err := a.out.Read(buf)
+		n, err := a.arecOut.Read(buf)
 		if err != nil {
 			return
 		}
@@ -505,76 +506,70 @@ func (a *audioRec) run() {
 		atomic.StoreInt32(&audioLevel, int32(smooth*100))
 
 		a.mu.Lock()
-		if a.wav != nil {
-			a.wav.Write(buf[:n])
-			a.n += int64(n)
+		if a.encIn != nil {
+			a.encIn.Write(buf[:n])
 		}
 		a.mu.Unlock()
 	}
 }
 
-func writeWavHeader(w io.Writer, dataLen int64) {
-	h := make([]byte, 44)
-	copy(h[0:], "RIFF")
-	binary.LittleEndian.PutUint32(h[4:], uint32(36+dataLen))
-	copy(h[8:], "WAVE")
-	copy(h[12:], "fmt ")
-	binary.LittleEndian.PutUint32(h[16:], 16)
-	binary.LittleEndian.PutUint16(h[20:], 1)
-	binary.LittleEndian.PutUint16(h[22:], 2)
-	binary.LittleEndian.PutUint32(h[24:], 48000)
-	binary.LittleEndian.PutUint32(h[28:], 48000*2*2)
-	binary.LittleEndian.PutUint16(h[32:], 4)
-	binary.LittleEndian.PutUint16(h[34:], 16)
-	copy(h[36:], "data")
-	binary.LittleEndian.PutUint32(h[40:], uint32(dataLen))
-	w.Write(h)
-}
-
 func (a *audioRec) Close() {
-	if a == nil || a.cmd == nil || a.cmd.Process == nil {
+	if a == nil {
 		return
 	}
 	a.mu.Lock()
-	if a.wav != nil {
-		f := a.wav
-		n := a.n
-		a.wav = nil
-		f.Seek(0, 0)
-		writeWavHeader(f, n)
-		f.Close()
-	}
+	in := a.encIn
+	enc := a.enc
+	a.encIn = nil
+	a.enc = nil
 	a.mu.Unlock()
-	a.cmd.Process.Kill()
-	a.cmd.Wait()
-	a.cmd = nil
+	if in != nil {
+		in.Close()
+	}
+	if enc != nil {
+		enc.Wait()
+	}
+	if a.arec != nil && a.arec.Process != nil {
+		a.arec.Process.Kill()
+		a.arec.Wait()
+		a.arec = nil
+	}
 }
 
+// startFile starts encoding the live PCM to an ADTS AAC file.
 func (a *audioRec) startFile(path string) error {
-	f, err := os.Create(path)
+	enc := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error",
+		"-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+		"-af", "volume="+strconv.FormatFloat(GAIN_DB, 'f', 0, 64)+"dB",
+		"-c:a", "aac", "-b:a", "128k", "-f", "adts", path)
+	in, err := enc.StdinPipe()
 	if err != nil {
 		return err
 	}
-	writeWavHeader(f, 0)
+	if err := enc.Start(); err != nil {
+		return err
+	}
 	a.mu.Lock()
-	a.wav = f
-	a.n = 0
+	a.enc = enc
+	a.encIn = in
+	a.path = path
 	a.mu.Unlock()
 	return nil
 }
 
 func (a *audioRec) stopFile() {
 	a.mu.Lock()
-	f := a.wav
-	n := a.n
-	a.wav = nil
+	in := a.encIn
+	enc := a.enc
+	a.encIn = nil
+	a.enc = nil
 	a.mu.Unlock()
-	if f == nil {
-		return
+	if in != nil {
+		in.Close()
 	}
-	f.Seek(0, 0)
-	writeWavHeader(f, n)
-	f.Close()
+	if enc != nil {
+		enc.Wait()
+	}
 }
 
 // ---- state -----------------------------------------------------------------
@@ -625,7 +620,12 @@ func listClips() []string {
 		m, _ := filepath.Glob(filepath.Join(clipsDir, pat))
 		for _, p := range m {
 			b := filepath.Base(p)
-			if strings.Contains(b, "_v.mkv") || strings.Contains(b, "_v.mp4") || strings.Contains(b, "_a.wav") {
+			if strings.Contains(b, "_v.mkv") || strings.Contains(b, "_v.mp4") ||
+				strings.Contains(b, "_a.wav") || strings.Contains(b, "_a.aac") ||
+				strings.Contains(b, ".tmp.") {
+				continue
+			}
+			if fi, err := os.Stat(p); err != nil || fi.Size() == 0 {
 				continue
 			}
 			all = append(all, p)
@@ -765,7 +765,7 @@ func startLive(record bool) {
 	if record {
 		status = "REC"
 		if audio != nil {
-			audio.startFile(clipBase + "_a.wav")
+			audio.startFile(clipBase + "_a.aac")
 		}
 	} else {
 		status = "READY"
@@ -797,8 +797,9 @@ func stopRecordingAsync() {
 		audio.stopFile()
 	}
 	v := clipBase + "_v.mkv"
-	a := clipBase + "_a.wav"
+	a := clipBase + "_a.aac"
 	final := clipBase + ".mp4"
+	tmp := clipBase + ".tmp.mp4"
 
 	// Bring the preview back immediately, before the mux.
 	j, err := ffmpegPipe(videoArgs(""), false)
@@ -810,10 +811,18 @@ func stopRecordingAsync() {
 		go pumpFrames(j, frames, nil)
 	}
 
-	mux(v, a, final)
-	os.Remove(v)
-	os.Remove(a)
-	ensureThumb(final)
+	// Mux to a temp name and rename on success: a partial file never appears
+	// as a finished clip. On failure keep _v.mkv/_a.aac for boot recovery.
+	if err := mux(v, a, tmp); err == nil {
+		os.Rename(tmp, final)
+		os.Remove(v)
+		os.Remove(a)
+		if fileExists(final) {
+			ensureThumb(final)
+		}
+	} else {
+		os.Remove(tmp)
+	}
 	clips = listClips()
 	saving = false
 	status = "READY"
@@ -841,7 +850,7 @@ func toggleRecord() {
 	recording = true
 	status = "REC"
 	if audio != nil {
-		audio.startFile(clipBase + "_a.wav")
+		audio.startFile(clipBase + "_a.aac")
 	}
 	statusOnly = true
 	go startRecordingAsync()
@@ -849,9 +858,15 @@ func toggleRecord() {
 
 func mux(video, audioPath, out string) error {
 	args := []string{"-y", "-hide_banner", "-loglevel", "error",
-		"-i", video, "-i", audioPath,
-		"-c:v", "copy", "-af", "volume=" + strconv.FormatFloat(GAIN_DB, 'f', 0, 64) + "dB",
-		"-c:a", "aac", "-b:a", "128k", "-shortest", out}
+		"-i", video, "-i", audioPath, "-c:v", "copy"}
+	if strings.HasSuffix(audioPath, ".wav") {
+		// legacy WAV: encode once
+		args = append(args, "-af", "volume="+strconv.FormatFloat(GAIN_DB, 'f', 0, 64)+"dB",
+			"-c:a", "aac", "-b:a", "128k")
+	} else {
+		args = append(args, "-c:a", "copy")
+	}
+	args = append(args, "-shortest", out)
 	cmd := exec.Command("ffmpeg", args...)
 	if err := cmd.Start(); err != nil {
 		return err
@@ -861,7 +876,7 @@ func mux(video, audioPath, out string) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(45 * time.Second):
+	case <-time.After(600 * time.Second):
 		if cmd.Process != nil {
 			cmd.Process.Kill()
 		}
@@ -1672,6 +1687,38 @@ func startHTTP() {
 	}
 }
 
+// recoverRecordings salvages _v.mkv/_a.aac pairs left by a crash or power cut,
+// and removes temps whose final clip already exists.
+func recoverRecordings() {
+	vs, _ := filepath.Glob(filepath.Join(clipsDir, "*_v.mkv"))
+	for _, v := range vs {
+		base := strings.TrimSuffix(v, "_v.mkv")
+		final := base + ".mp4"
+		if fi, err := os.Stat(final); err == nil && fi.Size() > 0 {
+			os.Remove(v)
+			os.Remove(base + "_a.aac")
+			os.Remove(base + "_a.wav")
+			continue
+		}
+		a := base + "_a.aac"
+		if !fileExists(a) {
+			a = base + "_a.wav"
+		}
+		if !fileExists(a) {
+			continue
+		}
+		tmp := base + ".tmp.mp4"
+		if err := mux(v, a, tmp); err != nil {
+			os.Remove(tmp)
+			continue
+		}
+		os.Rename(tmp, final)
+		os.Remove(v)
+		os.Remove(a)
+		ensureThumb(final)
+	}
+}
+
 func main() {
 	if err := openFB(); err != nil {
 		fmt.Fprintln(os.Stderr, "fb:", err)
@@ -1714,6 +1761,7 @@ func main() {
 
 	clips = listClips()
 	go generateThumbs()
+	go recoverRecordings()
 	startLive(false)
 
 	meterTick := time.NewTicker(100 * time.Millisecond)

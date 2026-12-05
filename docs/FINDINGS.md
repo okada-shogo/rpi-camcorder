@@ -138,3 +138,26 @@ border.
 - Preview region 320×240 ≈ 13–18 fps (fbtft sends full dirty scanlines).
 - H.264 recording: no re-encode, ~4 Mbit/s.
 - Audio: 48 kHz stereo AAC 128 kbit/s.
+
+## Power loss / interrupted mux corrupts clips
+
+The app records video to `<clip>_v.mkv` and audio to `<clip>_a.aac` continuously,
+then muxes them into `<clip>.mp4` on STOP.
+
+The original implementation muxed a WAV with AAC encoding under a **45 s
+timeout**. Recordings longer than ~45 s exceeded it, so ffmpeg was killed
+mid-write and left partial MP4s (sizes like 4/8/16/68 MB) with no `moov` atom.
+The failure path also deleted the `_v.mkv`/`_a.wav`, making recovery impossible.
+
+Fixes:
+
+- audio is encoded to **AAC during capture**, so the final mux is `-c:a copy`
+  (fast, no timeout risk)
+- the mux writes `<clip>.tmp.mp4` and **renames on success**, so a partial file
+  never appears as a finished clip
+- on failure the `_v.mkv`/`_a.aac` are **kept**
+- `recoverRecordings()` muxes leftover `_v.mkv` + `_a.aac` on boot
+- 0-byte files and `_v`/`_a`/`.tmp` names are hidden from the UI
+
+The `_v.mkv` buffer is Matroska and streaming-friendly, so a power cut during
+recording usually leaves a playable file up to the last written cluster.
