@@ -161,3 +161,30 @@ Fixes:
 
 The `_v.mkv` buffer is Matroska and streaming-friendly, so a power cut during
 recording usually leaves a playable file up to the last written cluster.
+
+## Repairing a truncated MP4 (missing moov)
+
+If a recording is killed mid-mux, the `.mp4` may contain `ftyp` + `mdat` but no
+`moov`, so players reject it. The sample data is still there; rebuild the index
+with `untrunc` using a healthy clip from the same recorder as the reference:
+
+```bash
+sudo apt install ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev
+git clone --depth 1 https://github.com/anthwlock/untrunc
+cd untrunc && make -j4
+
+./untrunc -n /path/to/healthy.mp4 /path/to/broken.mp4
+# -> broken.mp4_fixed.mp4
+```
+
+`untrunc` scans the `mdat`, infers sample boundaries from the H.264 NAL
+structure, and writes a new `moov`. In testing it recovered a 66 MB partial into
+2 min 12 s of clean H.264/AAC, and 16/8 MB partials into 32 s / 16 s. Verify
+with:
+
+```bash
+ffmpeg -v error -i fixed.mp4 -f null -
+```
+
+This works even when the `_v.mkv` source is gone, because the partial `.mp4`
+itself still holds the media samples.
